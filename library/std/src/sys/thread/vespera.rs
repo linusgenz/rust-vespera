@@ -1,17 +1,19 @@
 // thread/vespera.rs
 
-use crate::io;
-use crate::mem::ManuallyDrop;
-use crate::num::NonZero;
 use crate::ffi::{CStr, c_void};
-use crate::thread::{ThreadInit};
-use crate::time::Duration;
+use crate::io;
+use crate::mem::{DropGuard, ManuallyDrop, MaybeUninit};
+use crate::num::NonZero;
+use crate::ptr;
 use crate::sys::pal::c;
+use crate::thread::ThreadInit;
+use crate::time::Duration;
 
 pub const DEFAULT_MIN_STACK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB
+const KERNEL_MIN_STACK_SIZE: usize = 16 * 1024; // 16 KiB (sys_unit_spawn MIN_STACK_SIZE)
 
 pub struct Thread {
-    id: c::UnitID,
+    id: c::pthread_t,
 }
 
 unsafe impl Send for Thread {}
@@ -19,55 +21,62 @@ unsafe impl Sync for Thread {}
 
 impl Thread {
     pub unsafe fn new(stack: usize, init: Box<ThreadInit>) -> io::Result<Thread> {
-        extern "C" fn thread_start(arg: u64) {
+        extern "C" fn thread_start(arg: *mut c_void) -> *mut c_void {
             unsafe {
-                let init = Box::from_raw(core::ptr::with_exposed_provenance_mut::<ThreadInit>(arg as usize));
+                let init = Box::from_raw(arg as *mut ThreadInit);
                 let rust_start = init.init();
                 rust_start();
+            }
+            ptr::null_mut()
+        }
+
+        let mut attr = MaybeUninit::<c::pthread_attr_t>::uninit();
+        assert_eq!(unsafe { c::pthread_attr_init(attr.as_mut_ptr()) }, 0);
+        let mut attr = DropGuard::new(&mut attr, |attr| {
+            assert_eq!(unsafe { c::pthread_attr_destroy(attr.as_mut_ptr()) }, 0);
+        });
+
+        if stack > 0 {
+            let stack_size = stack.max(KERNEL_MIN_STACK_SIZE);
+            let ret = unsafe { c::pthread_attr_setstacksize(attr.as_mut_ptr(), stack_size) };
+            if ret != 0 {
+                return Err(io::Error::from_raw_os_error(ret));
             }
         }
 
         let data = Box::into_raw(init);
-
-        let realm_id = current_realm_id();
-
-        let entry: u64 = unsafe { core::mem::transmute(thread_start as *const ()) };
-
-        let unit_id = unsafe {
-            c::spawn_unit(
-                realm_id,
-                entry,
-                data.expose_provenance() as u64,
-                stack as u64,
-            )
+        let mut native: c::pthread_t = ptr::null_mut();
+        let ret = unsafe {
+            c::pthread_create(&mut native, attr.as_ptr(), thread_start, data as *mut c_void)
         };
 
-        if (unit_id as i64) < 0 {
+        if ret != 0 {
             drop(unsafe { Box::from_raw(data) });
-            return Err(io::Error::from_raw_os_error(-(unit_id as i64) as i32));
+            return Err(io::Error::from_raw_os_error(ret));
         }
 
-        Ok(Thread { id: unit_id })
+        Ok(Thread { id: native })
     }
 
     pub fn join(self) {
-        let id = ManuallyDrop::new(self).id;
-        let mut exit_code: i64 = 0;
-        let ret = unsafe { c::join_unit(id, &mut exit_code) };
-        assert!(ret == 0, "join_unit failed: {} tried to get unit id {:?}", io::Error::from_raw_os_error(-ret as i32), id);
+        let id = self.into_id();
+        let ret = unsafe { c::pthread_join(id, ptr::null_mut()) };
+        assert!(ret == 0, "pthread_join failed: {}", io::Error::from_raw_os_error(ret));
     }
 
-    pub fn id(&self) -> c::UnitID {
+    pub fn id(&self) -> c::pthread_t {
         self.id
+    }
+
+    pub fn into_id(self) -> c::pthread_t {
+        ManuallyDrop::new(self).id
     }
 }
 
 impl Drop for Thread {
     fn drop(&mut self) {
-        // Wenn join() nicht aufgerufen wurde, detachen wir die Unit.
-        // VesperaOS hat kein explizites detach-syscall — eine Unit die
-        // niemand joined wird beim Realm-Teardown automatisch aufgeräumt.
-        // Hier nichts zu tun; kein Leak.
+        let ret = unsafe { c::pthread_detach(self.id) };
+        debug_assert_eq!(ret, 0);
     }
 }
 
@@ -75,23 +84,24 @@ pub fn available_parallelism() -> io::Result<NonZero<usize>> {
     unsafe {
         let path = b"/dev/cpuinfo\0";
 
-        let handle = c::open(path.as_ptr() as *const _, 0);
-        if (handle as isize) < 0 {
+        let fd = c::open(path.as_ptr() as *const _, c::O_RDONLY);
+        if fd < 0 {
             return Err(io::Error::last_os_error());
         }
 
-        let mut info = core::mem::MaybeUninit::<c::cpu_info>::uninit();
+        let mut info = MaybeUninit::<c::cpu_info>::uninit();
 
         let ret = c::read(
-            handle,
+            fd,
             info.as_mut_ptr() as *mut c_void,
             core::mem::size_of::<c::cpu_info>(),
         );
 
-        c::close(handle);
+        let saved_err = if ret < 0 { Some(io::Error::last_os_error()) } else { None };
+        c::close(fd);
 
-        if ret < 0 {
-            return Err(io::Error::last_os_error());
+        if let Some(err) = saved_err {
+            return Err(err);
         }
         if ret as usize != core::mem::size_of::<c::cpu_info>() {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"));
@@ -111,27 +121,24 @@ pub fn current_os_id() -> Option<u64> {
 }
 
 pub fn yield_now() {
-    unsafe { c::sched_yield(); }
+    unsafe {
+        c::sched_yield();
+    }
 }
 
 pub fn set_name(_name: &CStr) {
     // TODO: sys_set_unit_name Syscall implementieren wenn gewünscht
-
 }
 
 pub fn sleep(dur: Duration) {
     use crate::sys::pal::c::timespec;
 
     let ts = timespec {
-        tv_sec:  dur.as_secs() as i64,
+        tv_sec: dur.as_secs() as i64,
         tv_nsec: dur.subsec_nanos() as i64,
     };
 
     unsafe {
-        c::nanosleep(&ts, core::ptr::null_mut());
+        c::nanosleep(&ts, ptr::null_mut());
     }
-}
-
-fn current_realm_id() -> c::RealmID {
-    unsafe { c::get_realm_id() }
 }

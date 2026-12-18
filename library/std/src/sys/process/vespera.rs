@@ -1,14 +1,7 @@
 // process/vespera.rs
 //
-// VesperaOS-Implementierung von std::process.
-//
-// Architektur-Unterschied zu unix.rs: kein fork()+exec() als zwei getrennte
-// Syscalls. spawn_realm() erzeugt Realm + lädt das ELF-Image + startet die
-// erste Unit in EINEM synchronen Aufruf und gibt Fehler direkt zurück.
-// Das eliminiert den ganzen CLOEXEC-Pipe-Tanz aus unix.rs (dort nötig, um
-// einen exec()-Fehler vom Kind zurück zum Parent zu melden, weil fork() und
-// exec() zwei getrennte Prozess-Zustände sind) -- bei uns gibt es diesen
-// Zwischenzustand schlicht nicht.
+// VesperaOS implementation of std::process backed by spawn_realm / wait_realm
+// and POSIX int fds mapped to kernel FILE_HANDLEs via libvesp's fd_table_get.
 
 use super::env::{CommandEnv, CommandEnvs, CommandResolvedEnvs};
 pub use crate::ffi::OsString as EnvKey;
@@ -16,7 +9,6 @@ use crate::ffi::{CString, OsStr, OsString};
 use crate::num::NonZero;
 use crate::path::Path;
 use crate::process::StdioPipes;
-use crate::sys::fd::FileDesc;
 use crate::sys::fs::File;
 use crate::sys::pal::c;
 use crate::sys::pipe::{self, Pipe};
@@ -48,8 +40,17 @@ pub enum Stdio {
     ParentStdout,
     ParentStderr,
     Pipe(ChildPipe),
-    #[allow(dead_code)] // existiert nur für den Debug-Impl, wie in unsupported.rs
+    #[allow(dead_code)]
     InheritFile(File),
+}
+
+fn fd_to_kernel_handle(fd: c::RawFd) -> io::Result<u64> {
+    let handle = unsafe { c::fd_table_get(fd) };
+    if handle == c::INVALID_HANDLE {
+        Err(io::Error::from_raw_os_error(c::EBADH))
+    } else {
+        Ok(handle)
+    }
 }
 
 impl Command {
@@ -132,8 +133,9 @@ impl Command {
 
     fn cstring_args(&self) -> io::Result<(CString, Vec<CString>)> {
         let to_cstring = |s: &OsStr| {
-            CString::new(s.as_encoded_bytes())
-                .map_err(|_| io::const_error!(io::ErrorKind::InvalidInput, "nul byte found in provided data"))
+            CString::new(s.as_encoded_bytes()).map_err(|_| {
+                io::const_error!(io::ErrorKind::InvalidInput, "nul byte found in provided data")
+            })
         };
         let program = to_cstring(&self.program)?;
         let mut args = Vec::with_capacity(self.args.len());
@@ -153,44 +155,56 @@ impl Command {
             let mut entry = OsString::from(k);
             entry.push("=");
             entry.push(v);
-            result.push(
-                CString::new(entry.as_encoded_bytes())
-                    .map_err(|_| io::const_error!(io::ErrorKind::InvalidInput, "nul byte found in provided data"))?,
-            );
+            result.push(CString::new(entry.as_encoded_bytes()).map_err(|_| {
+                io::const_error!(io::ErrorKind::InvalidInput, "nul byte found in provided data")
+            })?);
         }
         Ok(Some(result))
     }
 
-    fn resolve_stdio(slot: Option<Stdio>) -> io::Result<(u64, Option<Pipe>, Option<Pipe>)> {
+    /// Resolves a Stdio slot into `(child_kernel_handle, our_pipe_end, keep_alive_until_spawn)`.
+    ///
+    /// When `readable_by_child` is true (stdin), the child receives the read end of a pipe and the
+    /// parent keeps the write end. When false (stdout/stderr), the child receives the write end
+    /// and the parent keeps the read end.
+    fn resolve_stdio(
+        slot: Stdio,
+        readable_by_child: bool,
+    ) -> io::Result<(u64, Option<Pipe>, Option<Pipe>)> {
         match slot {
-            None | Some(Stdio::Inherit) => Ok((0, None, None)),
+            Stdio::Inherit => Ok((0, None, None)),
 
-            Some(Stdio::Null) => {
+            Stdio::Null => {
                 let mut opts = crate::sys::fs::OpenOptions::new();
-                opts.read(true);
-                opts.write(true);
+                if readable_by_child {
+                    opts.read(true);
+                } else {
+                    opts.write(true);
+                }
                 let f = File::open(Path::new("/dev/null"), &opts)?;
-                let handle = f.as_raw_handle() as u64;
-                Ok((handle, None, Some(unsafe { Pipe::from_raw_handle(f.into_raw_handle()) })))
+                let handle = fd_to_kernel_handle(f.as_raw_fd())?;
+                Ok((handle, None, Some(unsafe { Pipe::from_raw_fd(f.into_raw_fd()) })))
             }
 
-            Some(Stdio::MakePipe) => {
-                let (ours, theirs) = pipe::pipe()?;
-                let handle = theirs.as_raw_handle() as u64;
+            Stdio::MakePipe => {
+                let (read_end, write_end) = pipe::pipe()?;
+                let (ours, theirs) =
+                    if readable_by_child { (write_end, read_end) } else { (read_end, write_end) };
+                let handle = fd_to_kernel_handle(theirs.as_raw_fd())?;
                 Ok((handle, Some(ours), Some(theirs)))
             }
 
-            Some(Stdio::Pipe(child_pipe)) => {
-                let handle = child_pipe.as_raw_handle() as u64;
+            Stdio::Pipe(child_pipe) => {
+                let handle = fd_to_kernel_handle(child_pipe.as_raw_fd())?;
                 Ok((handle, None, Some(child_pipe)))
             }
 
-            Some(Stdio::ParentStdout) => Ok((c::HANDLE_STDOUT, None, None)),
-            Some(Stdio::ParentStderr) => Ok((c::HANDLE_STDERR, None, None)),
+            Stdio::ParentStdout => Ok((c::HANDLE_STDOUT, None, None)),
+            Stdio::ParentStderr => Ok((c::HANDLE_STDERR, None, None)),
 
-            Some(Stdio::InheritFile(f)) => {
-                let handle = f.as_raw_handle() as u64;
-                Ok((handle, None, Some(unsafe { Pipe::from_raw_handle(f.into_raw_handle()) })))
+            Stdio::InheritFile(f) => {
+                let handle = fd_to_kernel_handle(f.as_raw_fd())?;
+                Ok((handle, None, Some(unsafe { Pipe::from_raw_fd(f.into_raw_fd()) })))
             }
         }
     }
@@ -223,18 +237,32 @@ impl Command {
             core::ptr::null()
         };
 
-        let stdin_default = if needs_stdin { Stdio::MakePipe } else { Stdio::Inherit };
+        let (default_in, default_out, default_err) = match default {
+            Stdio::Inherit => {
+                (if needs_stdin { Stdio::Inherit } else { Stdio::Null }, Stdio::Inherit, Stdio::Inherit)
+            }
+            Stdio::MakePipe => {
+                (if needs_stdin { Stdio::MakePipe } else { Stdio::Null }, Stdio::MakePipe, Stdio::MakePipe)
+            }
+            Stdio::Null => (Stdio::Null, Stdio::Null, Stdio::Null),
+            other => (if needs_stdin { other } else { Stdio::Null }, Stdio::Inherit, Stdio::Inherit),
+        };
 
-        let (stdin_h, our_stdin, stdin_parent_copy) = Self::resolve_stdio(self.stdin.take())?;
-        let (stdout_h, our_stdout, stdout_parent_copy) = Self::resolve_stdio(self.stdout.take())?;
-        let (stderr_h, our_stderr, stderr_parent_copy) = Self::resolve_stdio(self.stderr.take())?;
+        let (stdin_h, our_stdin, _stdin_child_copy) =
+            Self::resolve_stdio(self.stdin.take().unwrap_or(default_in), true)?;
+        let (stdout_h, our_stdout, _stdout_child_copy) =
+            Self::resolve_stdio(self.stdout.take().unwrap_or(default_out), false)?;
+        let (stderr_h, our_stderr, _stderr_child_copy) =
+            Self::resolve_stdio(self.stderr.take().unwrap_or(default_err), false)?;
 
         let cwd_cstr = self
             .cwd
             .as_ref()
             .map(|c| CString::new(c.as_encoded_bytes()))
             .transpose()
-            .map_err(|_| io::const_error!(io::ErrorKind::InvalidInput, "nul byte found in provided data"))?;
+            .map_err(|_| {
+                io::const_error!(io::ErrorKind::InvalidInput, "nul byte found in provided data")
+            })?;
 
         let mut cfg = c::spawn_config {
             stdin_handle: stdin_h,
@@ -244,17 +272,21 @@ impl Command {
             realm_name: core::ptr::null_mut(),
             uid: self.uid.unwrap_or(0),
             gid: self.gid.unwrap_or(0),
-            home: cwd_cstr.as_ref().map(|c| c.as_ptr() as *mut _).unwrap_or(core::ptr::null_mut()),
+            home: cwd_cstr
+                .as_ref()
+                .map(|c| c.as_ptr() as *mut _)
+                .unwrap_or(core::ptr::null_mut()),
         };
 
         let rid: c::RealmID = unsafe {
             c::spawn_realm(program.as_ptr(), argv_ptrs.as_ptr(), envp_arg, &mut cfg)
         };
 
-
-        if (rid as i64) < 0 {
-            return Err(io::Error::from_raw_os_error(-(rid as i64) as i32));
-        }
+        // Drop the parent's references to the child's pipe ends now that the
+        // child realm has duplicated them into its own handle table.
+        drop(_stdin_child_copy);
+        drop(_stdout_child_copy);
+        drop(_stderr_child_copy);
 
         if (rid as i64) < 0 {
             return Err(io::Error::from_raw_os_error(-(rid as i64) as i32));
@@ -387,7 +419,6 @@ impl<'a> fmt::Debug for CommandArgs<'a> {
 
 pub struct Process {
     rid: c::RealmID,
-
     status: Option<ExitStatus>,
 }
 
@@ -397,8 +428,6 @@ impl Process {
     }
 
     pub fn kill(&mut self) -> io::Result<()> {
-        // VesperaOS exponiert noch keine eigenen Signal-Konstanten über die
-        // FFI -- POSIX-Standardwert verwendet.
         const SIGKILL: i32 = 9;
         self.send_signal(SIGKILL)
     }
